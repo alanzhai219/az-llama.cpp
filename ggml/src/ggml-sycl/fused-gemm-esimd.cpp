@@ -1159,7 +1159,7 @@ GROUPED_GEMM_ESIMD_INSTANCE(block_q6_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q5_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q4_K)
 
-template <int MR, int BN, bool AOS> struct prefill_q4_K_esimd_kernel {
+template <int MR, int BN, bool AOS> struct fused_gemm_q4_K_esimd_kernel {
     using F = grouped_gemm_esimd_a<block_q4_K, MR>;
 
     const uint8_t *    src0;
@@ -1292,8 +1292,8 @@ template <int MR, int BN, bool AOS> struct prefill_q4_K_esimd_kernel {
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
-bool ggml_sycl_prefill_q4_K_esimd(const void * src0, const sycl::half * packed, float * dst, int M, int N, int Npad,
-                                  int K, int ldd, bool reordered, dpct::queue_ptr stream) {
+bool ggml_sycl_fused_gemm_q4_K_esimd(const void * src0, const sycl::half * packed, float * dst, int M, int N, int Npad,
+                                     int K, int ldd, bool reordered, dpct::queue_ptr stream) {
     constexpr int MR = 16;
     constexpr int BN = 64;
     if (!g_ggml_sycl_enable_esimd || M % MR != 0 || K % QK_K != 0 ||
@@ -1307,10 +1307,10 @@ bool ggml_sycl_prefill_q4_K_esimd(const void * src0, const sycl::half * packed, 
     const size_t  lsize    = (total % 8 == 0 && groups_n <= 8) ? 8 : (size_t) (groups_n <= 8 ? groups_n : 1);
     const sycl::nd_range<1> range(total, lsize);
     if (reordered) {
-        stream->parallel_for(range, prefill_q4_K_esimd_kernel<MR, BN, false>{
+        stream->parallel_for(range, fused_gemm_q4_K_esimd_kernel<MR, BN, false>{
                                         (const uint8_t *) src0, packed, dst, M, N, Npad, K, ldd });
     } else {
-        stream->parallel_for(range, prefill_q4_K_esimd_kernel<MR, BN, true>{
+        stream->parallel_for(range, fused_gemm_q4_K_esimd_kernel<MR, BN, true>{
                                         (const uint8_t *) src0, packed, dst, M, N, Npad, K, ldd });
     }
     return true;

@@ -860,8 +860,9 @@ template <> struct fg_soa<block_iq4_nl> : fg_soa_iq4<GGML_TYPE_IQ4_NL> {};
 template <> struct fg_soa<block_iq4_xs> : fg_soa_iq4<GGML_TYPE_IQ4_XS> {};
 
 
-// NSPLIT sub-groups share each decoded A tile across adjacent BN-wide output tiles.
-template <typename S, typename block_q_t, bool reordered, int NSPLIT = 1>
+// one SG_ROWS x BN output tile: B columns [b0, b0 + BN) of packed_b go to dst columns [n0, n1),
+// n1 - n0 <= BN
+template <typename S, typename block_q_t, bool reordered>
 static void fused_dequant_gemm_tile(
     const block_q_t * __restrict__ x,
     const typename S::tsb * __restrict__ packed_b,
@@ -880,12 +881,7 @@ static void fused_dequant_gemm_tile(
         const int  lane   = sg.get_local_id()[0];
         const int  m0     = item.get_group(1) * S::SG_ROWS;
         const int  nstep  = K / FG_BK;
-        constexpr int KSPLIT = FG_KSPLIT / NSPLIT;
-        static_assert(FG_KSPLIT % NSPLIT == 0, "bad N split");
-        const int  split_k = sg_id / NSPLIT;
-        const int  split_n = sg_id % NSPLIT;
-        constexpr int KSTAGE = NSPLIT > 1 ? 4 : 1;
-        const int  a_base = split_k * KSTAGE * S::SG_ROWS * FG_BK;
+        const int  a_base = sg_id * S::SG_ROWS * FG_BK;
         const int  c_base = sg_id * S::SG_ROWS * S::BN;
 
         mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, S::TM, S::TN> acc[S::MT][S::NT];
@@ -899,83 +895,66 @@ static void fused_dequant_gemm_tile(
 
         // lane decodes rows lane, lane + SG, ... of the sub-group's SG_ROWS
         constexpr int         KPB     = fg_block_traits<block_q_t>::qk / FG_BK; // k steps per block
-        static_assert(NSPLIT == 1 || KPB % KSPLIT == 0, "shared A needs equal K loop counts");
-        static_assert(NSPLIT == 1 || KPB % (KSPLIT * KSTAGE) == 0, "staged K needs equal loop counts");
         const size_t          bpr     = K / fg_block_traits<block_q_t>::qk;
         const size_t          nblocks = (size_t) M * bpr;
         size_t                row_blk[S::RPL];
         bool                  row_ok[S::RPL];
+        typename EA::pair *   a[S::RPL];
 #pragma unroll
         for (int r = 0; r < S::RPL; ++r) {
             const int row = m0 + r * S::SG + lane;
             row_ok[r]  = row < M;
             row_blk[r] = (size_t) (row_ok[r] ? row : 0) * bpr;
+            a[r]       = (typename EA::pair *) &tile_a[a_base + (r * S::SG + lane) * FG_BK];
         }
 
         const auto b_ptr = sycl::address_space_cast<sycl::access::address_space::global_space,
                                                     sycl::access::decorated::no>(packed_b);
         const int b_stride = Npad * S::VNNI;
 
-        const int kb_begin = (split_k * nstep) / KSPLIT;
-        const int kb_end   = ((split_k + 1) * nstep) / KSPLIT;
-        for (int kb = kb_begin; kb < kb_end; kb += KSTAGE) {
-            if (split_n == 0) {
+        const int kb_begin = (sg_id * nstep) / FG_KSPLIT;
+        const int kb_end   = ((sg_id + 1) * nstep) / FG_KSPLIT;
+        for (int kb = kb_begin; kb < kb_end; ++kb) {
 #pragma unroll
-                for (int step = 0; step < KSTAGE; ++step) {
+            for (int r = 0; r < S::RPL; ++r) {
+                if (row_ok[r]) {
+                    if constexpr (reordered) {
+                        fg_soa<block_q_t>::template stage<EA>((const uint8_t *) x, nblocks, row_blk[r] + kb / KPB, kb,
+                                                              a[r]);
+                    } else {
+                        fg_stage_a<EA>(x + row_blk[r], kb, a[r]);
+                    }
+                } else {
 #pragma unroll
-                    for (int r = 0; r < S::RPL; ++r) {
-                        typename EA::pair * a = (typename EA::pair *) &tile_a[a_base + (step * S::SG_ROWS + r * S::SG + lane) * FG_BK];
-                        const int k = kb + step;
-                        if (row_ok[r]) {
-                            if constexpr (reordered) {
-                                fg_soa<block_q_t>::template stage<EA>((const uint8_t *) x, nblocks, row_blk[r] + k / KPB, k, a);
-                            } else {
-                                fg_stage_a<EA>(x + row_blk[r], k, a);
-                            }
-                        } else {
-#pragma unroll
-                            for (int j = 0; j < FG_BK / 2; ++j) {
-                                a[j] = EA::make(0.0f, 0.0f);
-                            }
-                        }
+                    for (int j = 0; j < FG_BK / 2; ++j) {
+                        a[r][j] = EA::make(0.0f, 0.0f);
                     }
                 }
             }
-            if constexpr (NSPLIT == 1) {
-                sycl::group_barrier(sg);
-            } else {
-                sycl::group_barrier(item.get_group());
-            }
+            sycl::group_barrier(sg);
 
 #pragma unroll
-            for (int step = 0; step < KSTAGE; ++step) {
+            for (int kt = 0; kt < FG_BK / S::TK; ++kt) {
+                const int kq0 = (kb * FG_BK + kt * S::TK) / S::VNNI;
+                mx::joint_matrix<sycl::sub_group, TB, mx::use::b, S::TK, S::TN, S::b_layout> sub_b[S::NT];
 #pragma unroll
-                for (int kt = 0; kt < FG_BK / S::TK; ++kt) {
-                    const int kq0 = ((kb + step) * FG_BK + kt * S::TK) / S::VNNI;
-                    mx::joint_matrix<sycl::sub_group, TB, mx::use::b, S::TK, S::TN, S::b_layout> sub_b[S::NT];
+                for (int nt = 0; nt < S::NT; ++nt) {
+                    mx::joint_matrix_load(sg, sub_b[nt], b_ptr + (size_t) kq0 * b_stride + (b0 + nt * S::TN) * S::VNNI, b_stride);
+                }
+#pragma unroll
+                for (int mt = 0; mt < S::MT; ++mt) {
+                    mx::joint_matrix<sycl::sub_group, TA, mx::use::a, S::TM, S::TK, mx::layout::row_major> sub_a;
+                    mx::joint_matrix_load(sg, sub_a,
+                        tile_a.template get_multi_ptr<sycl::access::decorated::no>() + a_base + (mt * S::TM) * FG_BK + kt * S::TK,
+                        FG_BK);
 #pragma unroll
                     for (int nt = 0; nt < S::NT; ++nt) {
-                        mx::joint_matrix_load(sg, sub_b[nt], b_ptr + (size_t) kq0 * b_stride + (b0 + split_n * S::BN + nt * S::TN) * S::VNNI, b_stride);
-                    }
-#pragma unroll
-                    for (int mt = 0; mt < S::MT; ++mt) {
-                        mx::joint_matrix<sycl::sub_group, TA, mx::use::a, S::TM, S::TK, mx::layout::row_major> sub_a;
-                        mx::joint_matrix_load(sg, sub_a,
-                            tile_a.template get_multi_ptr<sycl::access::decorated::no>() + a_base + (step * S::SG_ROWS + mt * S::TM) * FG_BK + kt * S::TK,
-                            FG_BK);
-#pragma unroll
-                        for (int nt = 0; nt < S::NT; ++nt) {
-                            mx::joint_matrix_mad(sg, acc[mt][nt], sub_a, sub_b[nt], acc[mt][nt]);
-                        }
+                        mx::joint_matrix_mad(sg, acc[mt][nt], sub_a, sub_b[nt], acc[mt][nt]);
                     }
                 }
             }
             // the next step overwrites tile_a
-            if constexpr (NSPLIT == 1) {
-                sycl::group_barrier(sg);
-            } else {
-                sycl::group_barrier(item.get_group());
-            }
+            sycl::group_barrier(sg);
         }
 
 #pragma unroll
@@ -990,7 +969,7 @@ static void fused_dequant_gemm_tile(
         sycl::group_barrier(item.get_group());
 
         // sum the K splits; consecutive lanes write consecutive rows of one dst column
-        for (int idx = item.get_local_linear_id(); idx < S::SG_ROWS * S::BN * NSPLIT; idx += S::WG_SIZE) {
+        for (int idx = item.get_local_linear_id(); idx < S::SG_ROWS * S::BN; idx += S::WG_SIZE) {
             const int r = idx % S::SG_ROWS;
             const int c = idx / S::SG_ROWS;
             const int m = m0 + r;
@@ -998,8 +977,8 @@ static void fused_dequant_gemm_tile(
             if (m < M && n < n1) {
                 float sum = 0.0f;
 #pragma unroll
-                for (int s = 0; s < KSPLIT; ++s) {
-                    sum += tile_c[(s * NSPLIT + c / S::BN) * S::SG_ROWS * S::BN + r * S::BN + c % S::BN];
+                for (int s = 0; s < FG_KSPLIT; ++s) {
+                    sum += tile_c[s * S::SG_ROWS * S::BN + r * S::BN + c];
                 }
                 if (dst_rows.map) {
                     const mmid_row_mapping row = dst_rows.map[n];
@@ -1013,19 +992,18 @@ static void fused_dequant_gemm_tile(
     }
 }
 
-template <typename S, typename block_q_t, bool reordered = false, int NSPLIT = 1>
+template <typename S, typename block_q_t, bool reordered = false>
 static void fused_dequant_gemm_launch(const void * src0, const typename S::tsb * packed, float * dst, const int M,
                                       const int N, const int Npad, const int K, const int ldd,
                                       const int64_t groups_n, const int64_t groups_m, dpct::queue_ptr stream) {
     stream->submit([&](sycl::handler & cgh) {
-        constexpr int KSTAGE = NSPLIT > 1 ? 4 : 1;
-        sycl::local_accessor<typename S::tsa, 1> tile_a((FG_KSPLIT / NSPLIT) * KSTAGE * S::SG_ROWS * FG_BK, cgh);
+        sycl::local_accessor<typename S::tsa, 1> tile_a(FG_KSPLIT * S::SG_ROWS * FG_BK, cgh);
         sycl::local_accessor<float, 1>          tile_c(FG_KSPLIT * S::SG_ROWS * S::BN, cgh);
         cgh.parallel_for(
             sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * S::WG_SIZE), sycl::range<2>(1, S::WG_SIZE)),
             [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(S::SG)]] {
-                const int n0 = item.get_group(0) * S::BN * NSPLIT;
-                fused_dequant_gemm_tile<S, block_q_t, reordered, NSPLIT>((const block_q_t *) src0, packed, dst, M, Npad, K,
+                const int n0 = item.get_group(0) * S::BN;
+                fused_dequant_gemm_tile<S, block_q_t, reordered>((const block_q_t *) src0, packed, dst, M, Npad, K,
                                                       ldd, n0, n0, N, tile_a, tile_c, item);
             });
     });
@@ -1102,10 +1080,6 @@ template <typename T> static constexpr bool fg_plain_ok() {
     return !std::is_same_v<T, block_q8_0> && !std::is_same_v<T, block_q2_K> && !std::is_same_v<T, block_q3_K> &&
            !std::is_same_v<T, block_q4_K> && !std::is_same_v<T, block_q5_K> &&
            !std::is_same_v<T, block_q6_K>;
-}
-
-template <typename T> static constexpr bool fg_prefill_ok() {
-    return std::is_same_v<T, block_q4_K> || std::is_same_v<T, block_q5_K>;
 }
 
 template <typename T, bool R> struct fg_tag {
@@ -1186,271 +1160,13 @@ static int fg_esimd_remap(dpct::queue_ptr stream, int combo, ggml_type src0_type
     return target;
 }
 
-template <typename S, bool reordered, int WG_M = 64, int SG_M = 2, int SG_N = 4>
-static void fused_dequant_gemm_prefill_q4_K_launch(const void * src0, const typename S::tsb * packed, float * dst,
-                                                   const int M, const int N, const int Npad, const int K, const int ldd,
-                                                   const int64_t groups_n, const int64_t groups_m,
-                                                   dpct::queue_ptr stream) {
-    constexpr int WG_N        = 128;
-    constexpr int NSG         = SG_M * SG_N;
-    constexpr int WG_SIZE     = NSG * S::SG;
-    constexpr int SG_M_ROWS   = WG_M / SG_M;
-    constexpr int SG_N_COLS   = WG_N / SG_N;
-    constexpr int MT          = SG_M_ROWS / S::TM;
-    constexpr int NT          = SG_N_COLS / S::TN;
-    constexpr int ROWS_PER_SG = WG_M / NSG;
-    constexpr int A_STRIDE    = QK_K + 16;
-    static_assert(S::SG == 16 && S::TM == 8 && S::TN == 16 && S::TK == 16 && S::VNNI == 2, "bad prefill combo");
-    static_assert(WG_M % SG_M == 0 && WG_N % SG_N == 0 && WG_M % NSG == 0 && ROWS_PER_SG % 2 == 0, "bad prefill tile");
-    static_assert(SG_M_ROWS % S::TM == 0 && SG_N_COLS % S::TN == 0, "bad prefill sg tile");
-    static_assert(WG_M * A_STRIDE * sizeof(sycl::half) >= WG_M * WG_N * sizeof(float), "tile_a must fit boundary C");
-
-    stream->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<sycl::half, 1> tile_a(WG_M * A_STRIDE, cgh);
-        cgh.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(groups_n, groups_m * WG_SIZE), sycl::range<2>(1, WG_SIZE)),
-            [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
-                if constexpr (fg_built<16>()) {
-                    const auto sg          = item.get_sub_group();
-                    const int  sg_id       = sg.get_group_id()[0];
-                    const int  lane        = sg.get_local_id()[0];
-                    const int  n0          = item.get_group(0) * WG_N;
-                    const int  m0          = item.get_group(1) * WG_M;
-                    const int  sg_m        = sg_id / SG_N;
-                    const int  sg_n        = sg_id % SG_N;
-                    const int  row_sg      = sg_m * SG_M_ROWS;
-                    const int  col_sg      = n0 + sg_n * SG_N_COLS;
-                    const int  half_sg     = lane >> 3;
-                    const int  lane_in_row = lane & 7;
-                    const int  chunk       = lane_in_row >> 1;
-                    const int  half_c      = lane_in_row & 1;
-                    const int  base_lane   = half_sg * 8;
-                    const int  bpr         = K / QK_K;
-                    const size_t nblocks   = (size_t) M * bpr;
-
-                    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, S::TM, S::TN> acc[MT][NT];
-#pragma unroll
-                    for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-                        for (int nt = 0; nt < NT; ++nt) {
-                            mx::joint_matrix_fill(sg, acc[mt][nt], 0.0f);
-                        }
-                    }
-
-                    const auto b_ptr = sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                                sycl::access::decorated::no>(packed);
-                    const auto a_slm = tile_a.template get_multi_ptr<sycl::access::decorated::no>();
-                    const int  b_stride = Npad * S::VNNI;
-
-                    for (int ib = 0; ib < bpr; ++ib) {
-                        // all sub-groups cooperate to decode WG_M rows of one Q4_K superblock (256 K)
-#pragma unroll
-                        for (int rr = 0; rr < ROWS_PER_SG; rr += 2) {
-                            const int r   = sg_id * ROWS_PER_SG + rr + half_sg;
-                            const int row = m0 + r;
-                            auto a0 = sycl::address_space_cast<sycl::access::address_space::local_space,
-                                                               sycl::access::decorated::no>(
-                                (sycl::half8 *) (a_slm.get() + r * A_STRIDE + chunk * 64 + half_c * 16));
-                            auto a1 = sycl::address_space_cast<sycl::access::address_space::local_space,
-                                                               sycl::access::decorated::no>(
-                                (sycl::half8 *) (a_slm.get() + r * A_STRIDE + chunk * 64 + 32 + half_c * 16));
-                            if (row < M) {
-                                const size_t blk_idx = (size_t) row * bpr + ib;
-                                uint32_t     h       = 0;
-                                const uint32_t * qs_ptr;
-                                if constexpr (reordered) {
-                                    const uint8_t * base   = (const uint8_t *) src0;
-                                    qs_ptr                 = (const uint32_t *) (base + blk_idx * (QK_K / 2));
-                                    const uint32_t * sc_p  = (const uint32_t *) (base + nblocks * (QK_K / 2) + blk_idx * K_SCALE_SIZE);
-                                    const uint32_t * dm_p  = (const uint32_t *) (base + nblocks * (QK_K / 2 + K_SCALE_SIZE) + blk_idx * 4);
-                                    if (lane_in_row == 0) {
-                                        h = *dm_p;
-                                    } else if (lane_in_row < 4) {
-                                        h = sc_p[lane_in_row - 1];
-                                    }
-                                } else {
-                                    const block_q4_K * blk = ((const block_q4_K *) src0) + blk_idx;
-                                    const uint32_t *   hdr = (const uint32_t *) blk;
-                                    if (lane_in_row < 4) {
-                                        h = hdr[lane_in_row];
-                                    }
-                                    qs_ptr = (const uint32_t *) blk->qs;
-                                }
-
-                                const uint32_t dm_u32 = sycl::select_from_group(sg, h, base_lane + 0);
-                                const uint32_t sc0    = sycl::select_from_group(sg, h, base_lane + 1);
-                                const uint32_t sc1    = sycl::select_from_group(sg, h, base_lane + 2);
-                                const uint32_t sc2    = sycl::select_from_group(sg, h, base_lane + 3);
-                                const sycl::half2 dm_h2 = sycl::bit_cast<sycl::half2>(dm_u32);
-                                const float dall = (float) dm_h2[0];
-                                const float dmin = (float) dm_h2[1];
-
-                                uint32_t s0, ms0, s1, ms1;
-                                if (chunk < 2) {
-                                    const int sh0 = 16 * chunk;
-                                    const int sh1 = sh0 + 8;
-                                    s0  = (sc0 >> sh0) & 63u;
-                                    ms0 = (sc1 >> sh0) & 63u;
-                                    s1  = (sc0 >> sh1) & 63u;
-                                    ms1 = (sc1 >> sh1) & 63u;
-                                } else {
-                                    const int sh0 = 16 * (chunk - 2);
-                                    const int sh1 = sh0 + 8;
-                                    const uint32_t b0 = (sc2 >> sh0) & 0xFFu;
-                                    const uint32_t b1 = (sc2 >> sh1) & 0xFFu;
-                                    s0  = (b0 & 0xFu) | (((sc0 >> (sh0 + 6)) & 3u) << 4);
-                                    ms0 = (b0 >> 4)   | (((sc1 >> (sh0 + 6)) & 3u) << 4);
-                                    s1  = (b1 & 0xFu) | (((sc0 >> (sh1 + 6)) & 3u) << 4);
-                                    ms1 = (b1 >> 4)   | (((sc1 >> (sh1 + 6)) & 3u) << 4);
-                                }
-                                const float d0   = dall * s0;
-                                const float min0 = dmin * ms0;
-                                const float d1   = dall * s1;
-                                const float min1 = dmin * ms1;
-
-                                const sycl::uint4 qv = ((const sycl::uint4 *) qs_ptr)[lane_in_row];
-                                const uint32_t qw[4] = { qv.x(), qv.y(), qv.z(), qv.w() };
-#pragma unroll
-                                for (int i = 0; i < 2; ++i) {
-                                    const uint32_t w0 = qw[2 * i + 0];
-                                    const uint32_t w1 = qw[2 * i + 1];
-                                    a0[i] = sycl::half8(
-                                        (sycl::half) (d0 * (w0 & 0xFu) - min0),
-                                        (sycl::half) (d0 * ((w0 >> 8) & 0xFu) - min0),
-                                        (sycl::half) (d0 * ((w0 >> 16) & 0xFu) - min0),
-                                        (sycl::half) (d0 * ((w0 >> 24) & 0xFu) - min0),
-                                        (sycl::half) (d0 * (w1 & 0xFu) - min0),
-                                        (sycl::half) (d0 * ((w1 >> 8) & 0xFu) - min0),
-                                        (sycl::half) (d0 * ((w1 >> 16) & 0xFu) - min0),
-                                        (sycl::half) (d0 * ((w1 >> 24) & 0xFu) - min0));
-                                    a1[i] = sycl::half8(
-                                        (sycl::half) (d1 * ((w0 >> 4) & 0xFu) - min1),
-                                        (sycl::half) (d1 * ((w0 >> 12) & 0xFu) - min1),
-                                        (sycl::half) (d1 * ((w0 >> 20) & 0xFu) - min1),
-                                        (sycl::half) (d1 * ((w0 >> 28) & 0xFu) - min1),
-                                        (sycl::half) (d1 * ((w1 >> 4) & 0xFu) - min1),
-                                        (sycl::half) (d1 * ((w1 >> 12) & 0xFu) - min1),
-                                        (sycl::half) (d1 * ((w1 >> 20) & 0xFu) - min1),
-                                        (sycl::half) (d1 * ((w1 >> 28) & 0xFu) - min1));
-                                }
-                            } else {
-                                a0[0] = sycl::half8(0.0f);
-                                a0[1] = sycl::half8(0.0f);
-                                a1[0] = sycl::half8(0.0f);
-                                a1[1] = sycl::half8(0.0f);
-                            }
-                        }
-
-                        sycl::group_barrier(item.get_group());
-
-#pragma unroll 4
-                        for (int kt = 0; kt < QK_K / S::TK; ++kt) {
-                            const int kq0 = (ib * QK_K + kt * S::TK) / S::VNNI;
-                            mx::joint_matrix<sycl::sub_group, typename S::tb, mx::use::b, S::TK, S::TN, S::b_layout> sub_b[NT];
-#pragma unroll
-                            for (int nt = 0; nt < NT; ++nt) {
-                                mx::joint_matrix_load(sg, sub_b[nt],
-                                    b_ptr + (size_t) kq0 * b_stride + (col_sg + nt * S::TN) * S::VNNI, b_stride);
-                            }
-#pragma unroll
-                            for (int mt = 0; mt < MT; ++mt) {
-                                mx::joint_matrix<sycl::sub_group, typename S::ta, mx::use::a, S::TM, S::TK, mx::layout::row_major> sub_a;
-                                mx::joint_matrix_load(sg, sub_a,
-                                    a_slm + (row_sg + mt * S::TM) * A_STRIDE + kt * S::TK, A_STRIDE);
-#pragma unroll
-                                for (int nt = 0; nt < NT; ++nt) {
-                                    mx::joint_matrix_mad(sg, acc[mt][nt], sub_a, sub_b[nt], acc[mt][nt]);
-                                }
-                            }
-                        }
-
-                        sycl::group_barrier(item.get_group());
-                    }
-
-                    if (m0 + WG_M <= M && n0 + WG_N <= N) {
-                        const auto dst_ptr = sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                                      sycl::access::decorated::no>(dst);
-#pragma unroll
-                        for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-                            for (int nt = 0; nt < NT; ++nt) {
-                                mx::joint_matrix_store(sg, acc[mt][nt],
-                                    dst_ptr + (size_t) (col_sg + nt * S::TN) * ldd + (m0 + row_sg + mt * S::TM),
-                                    ldd, mx::layout::col_major);
-                            }
-                        }
-                    } else {
-                        auto c_slm = sycl::address_space_cast<sycl::access::address_space::local_space,
-                                                              sycl::access::decorated::no>((float *) a_slm.get());
-#pragma unroll
-                        for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-                            for (int nt = 0; nt < NT; ++nt) {
-                                mx::joint_matrix_store(sg, acc[mt][nt],
-                                    c_slm + (row_sg + mt * S::TM) * WG_N + (sg_n * SG_N_COLS + nt * S::TN),
-                                    WG_N, mx::layout::row_major);
-                            }
-                        }
-                        sycl::group_barrier(item.get_group());
-                        const float * c_buf = (const float *) a_slm.get();
-                        for (int idx = item.get_local_linear_id(); idx < WG_M * WG_N; idx += WG_SIZE) {
-                            const int r = idx % WG_M;
-                            const int c = idx / WG_M;
-                            const int m = m0 + r;
-                            const int n = n0 + c;
-                            if (m < M && n < N) {
-                                dst[(size_t) n * ldd + m] = c_buf[r * WG_N + c];
-                            }
-                        }
-                    }
-                }
-            });
-    });
-}
-
 template <typename S>
-static bool fg_fused_prefill_q4_K_run(bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
-                                      float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd, ggml_sycl_pool & pool,
-                                      dpct::queue_ptr stream) {
-    constexpr int WG_M     = 32;
-    constexpr int WG_N     = 128;
-    constexpr int SG_M     = 2;
-    constexpr int SG_N     = 4;
-    const int64_t groups_n = (N + WG_N - 1) / WG_N;
-    const int64_t groups_m = (M + WG_M - 1) / WG_M;
-    const int     Npad     = (int) (groups_n * WG_N);
-
-    ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
-    if (src1_type == GGML_TYPE_F16) {
-        fused_gemm_pack_b<typename S::EB>((const sycl::half *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
-    } else if (src1_type == GGML_TYPE_BF16) {
-        fused_gemm_pack_b<typename S::EB>((const fg_bf16 *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
-    } else {
-        fused_gemm_pack_b<typename S::EB>((const float *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
-    }
-
-    if (ggml_sycl_prefill_q4_K_esimd(src0, packed_b.get(), dst, (int) M, (int) N, Npad, (int) K, (int) ldd,
-                                     src0_reordered, stream)) {
-        return true;
-    }
-
-    if (src0_reordered) {
-        fused_dequant_gemm_prefill_q4_K_launch<S, true, WG_M, SG_M, SG_N>(src0, packed_b.get(), dst, (int) M, (int) N, Npad,
-                                                                          (int) K, (int) ldd, groups_n, groups_m, stream);
-    } else {
-        fused_dequant_gemm_prefill_q4_K_launch<S, false, WG_M, SG_M, SG_N>(src0, packed_b.get(), dst, (int) M, (int) N, Npad,
-                                                                           (int) K, (int) ldd, groups_n, groups_m, stream);
-    }
-    return true;
-}
-
-template <typename S, int NSPLIT = 1>
 static bool fg_fused_run(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
                          float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd, ggml_sycl_pool & pool,
                          dpct::queue_ptr stream) {
-    const int64_t groups_n = (N + S::BN * NSPLIT - 1) / (S::BN * NSPLIT);
+    const int64_t groups_n = (N + S::BN - 1) / S::BN;
     const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
-    const int     Npad     = (int) (groups_n * S::BN * NSPLIT);
+    const int     Npad     = (int) (groups_n * S::BN);
 
     // src1 is read in its own type: one pass, converted in registers only if B differs
     ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
@@ -1465,44 +1181,68 @@ static bool fg_fused_run(ggml_type src0_type, bool src0_reordered, const void * 
     const typename S::tsb * packed = packed_b.get();
     return fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
         using block_q_t = typename decltype(tag)::type;
-        if constexpr ((NSPLIT == 1 && fg_plain_ok<block_q_t>()) || (NSPLIT > 1 && fg_prefill_ok<block_q_t>())) {
-            fused_dequant_gemm_launch<S, block_q_t, decltype(tag)::reordered, NSPLIT>(src0, packed, dst, (int) M, (int) N,
+        if constexpr (fg_plain_ok<block_q_t>()) {
+            fused_dequant_gemm_launch<S, block_q_t, decltype(tag)::reordered>(src0, packed, dst, (int) M, (int) N,
                                                                               Npad, (int) K, (int) ldd, groups_n,
                                                                               groups_m, stream);
         }
     });
 }
 
-static bool fg_prefill_device_preferred(dpct::queue_ptr stream) {
-    (void) stream;
-    bool env_set = std::getenv("GGML_SYCL_FG_ENABLE") != nullptr;
-    if (env_set) {
-        return std::atoi(std::getenv("GGML_SYCL_FG_ENABLE")) != 0;
-    }
-    return false;
-    /*
-    const auto & info = ggml_sycl_info();
-    const auto   id   = dpct::dev_mgr::instance().get_device_id(stream->get_device());
-    if (id >= (unsigned int) info.device_count || id >= GGML_SYCL_MAX_DEVICES) {
+static bool fg_esimd_dense_enabled() {
+    const char * env = std::getenv("GGML_SYCL_FG_ENABLE");
+    return env != nullptr && std::atoi(env) != 0;
+}
+
+static bool fg_esimd_run(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
+                         ggml_type src1_type, int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K,
+                         int64_t ldd, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    constexpr int     BN    = 64;
+    constexpr int64_t min_n = GGML_SYCL_FG_MAX_N + 1;
+    constexpr int64_t max_n = 128;
+    if (!fg_esimd_dense_enabled() ||
+        !g_ggml_sycl_enable_esimd ||
+        src0_type != GGML_TYPE_Q4_K ||
+        g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F16 ||
+        !fg_mode_meets(GGML_SYCL_DYNAMIC_PRECISION_F16, src1_prec) ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
+        (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) ||
+        N < min_n || !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd, max_n) ||
+        M % 16 != 0) {
         return false;
     }
-    const auto & device = info.devices[id];
-    // Shared A reduces dequantization work, but adds work-group barriers. Keep dGPUs on the library path.
-    if (device.l0_device_type_valid) {
-        return !device.l0_discrete_gpu;
+    if constexpr (fg_listed<16>()) {
+        if (fg_device_combos(stream->get_device()) & (1 << 0)) {
+            const int64_t groups_n = (N + BN - 1) / BN;
+            const int     Npad     = (int) (groups_n * BN);
+
+            ggml_sycl_pool_alloc<sycl::half> packed_b(pool, (size_t) K * Npad);
+            if (src1_type == GGML_TYPE_F16) {
+                fused_gemm_pack_b<fg_elem<fg_half>>((const sycl::half *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+            } else if (src1_type == GGML_TYPE_BF16) {
+                fused_gemm_pack_b<fg_elem<fg_half>>((const fg_bf16 *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+            } else {
+                fused_gemm_pack_b<fg_elem<fg_half>>((const float *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+            }
+
+            switch (src0_type) {
+                case GGML_TYPE_Q4_K:
+                    return ggml_sycl_fused_gemm_q4_K_esimd(src0, packed_b.get(), dst, (int) M, (int) N, Npad, (int) K,
+                                                           (int) ldd, src0_reordered, stream);
+                default:
+                    return false;
+            }
+        }
     }
-    return device.hw_info.gpu_family == GPU_FAMILY_IGPU_NON_XE ||
-           device.hw_info.gpu_family == GPU_FAMILY_IGPU_XE;
-    */
+    return false;
 }
 
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    // Q6_K stays on the library path: shared A regresses long-K dense GEMM.
-    const bool prefill = (src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K) &&
-                        N > GGML_SYCL_FG_MAX_N && N <= 128 && fg_prefill_device_preferred(stream);
-    // The prefill tile shares A across N; other dense formats keep the narrow gate.
+    if (fg_esimd_run(src0_type, src0_reordered, src0, src1, src1_type, src1_prec, dst, M, N, K, ldd, pool, stream)) {
+        return true;
+    }
     // src0_reordered: the persistent weight reorder may have been installed on this
     // tensor by an earlier small-batch mul_mat; the A stage then has to decode the
     // SoA layout. Types without an SoA stage (fg_soa<T>::supported == false)
@@ -1511,13 +1251,13 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, cons
     bool plain_ok = false;
     fg_visit_type(src0_type, src0_reordered, [&](auto tag) { plain_ok = fg_plain_ok<typename decltype(tag)::type>(); });
     if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
-        !ggml_sycl_xmx_gather_type_enabled(src0_type) || (!plain_ok && !prefill)) {
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !plain_ok) {
         return false;
     }
     if (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) {
         return false;
     }
-    if (!ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, prefill ? 1 : N, K, ldd)) {
+    if (!ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd)) {
         return false;
     }
     const int combo = fg_pick_combo(stream, src1_type, src1_prec);
@@ -1526,22 +1266,7 @@ bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, cons
     }
     bool launched = false;
     fg_visit_combo(combo, [&](auto s) {
-        using S = decltype(s);
-        if (prefill) {
-            if constexpr (S::SG == 16 && S::TM == 8 && S::TN == 16 && S::TK == 16 &&
-                          std::is_same_v<typename S::ta, fg_half> && std::is_same_v<typename S::tb, fg_half>) {
-                if (src0_type == GGML_TYPE_Q4_K) {
-                    launched = fg_fused_prefill_q4_K_run<S>(src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
-                } else {
-                    launched = fg_fused_run<S, 2>(src0_type, src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
-                }
-            } else if constexpr (S::SG == 16 && S::efficient && std::is_same_v<typename S::ta, fg_half> &&
-                                 std::is_same_v<typename S::tb, fg_half>) {
-                launched = fg_fused_run<S, 2>(src0_type, src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
-            }
-        } else {
-            launched = fg_fused_run<S>(src0_type, src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
-        }
+        launched = fg_fused_run<decltype(s)>(src0_type, src0_reordered, src0, src1, src1_type, dst, M, N, K, ldd, pool, stream);
     });
     return launched;
 }
