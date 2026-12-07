@@ -1171,6 +1171,11 @@ template <int MR, int BN, bool AOS> struct fused_gemm_q4_K_esimd_kernel {
     int                K;
     int                ldd;
 
+    // Note:: config the kernel using 256 GRF instead of automatic or 128.
+    auto get(syclexp::properties_tag) const {
+        return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> };
+    }
+
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         if constexpr (grouped_gemm_built<grouped_gemm_xe2>()) {
             run(it);
@@ -1288,8 +1293,6 @@ template <int MR, int BN, bool AOS> struct fused_gemm_q4_K_esimd_kernel {
             block_store<float, MR>(dst + (size_t) (n0 + c) * ldd + m0, col, element_aligned_tag{});
         }
     }
-
-    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
 bool ggml_sycl_fused_gemm_q4_K_esimd(const void * src0, const sycl::half * packed, float * dst, int M, int N, int Npad,
@@ -1304,7 +1307,7 @@ bool ggml_sycl_fused_gemm_q4_K_esimd(const void * src0, const sycl::half * packe
     }
     const int64_t groups_n = (N + BN - 1) / BN;
     const size_t  total    = (size_t) groups_n * (M / MR);
-    const size_t  lsize    = (total % 8 == 0 && groups_n <= 8) ? 8 : (size_t) (groups_n <= 8 ? groups_n : 1);
+    const size_t  lsize    = (total % 8 == 0) ? 8 : (total % 4 == 0 ? 4 : (total % 2 == 0 ? 2 : 1));
     const sycl::nd_range<1> range(total, lsize);
     if (reordered) {
         stream->parallel_for(range, fused_gemm_q4_K_esimd_kernel<MR, BN, false>{

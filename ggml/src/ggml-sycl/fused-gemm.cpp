@@ -1237,9 +1237,76 @@ static bool fg_esimd_run(ggml_type src0_type, bool src0_reordered, const void * 
     return false;
 }
 
+static bool fg_grouped_esimd_dense_enabled() {
+    const char * env = std::getenv("GGML_SYCL_FG_GROUPED_ESIMD");
+    return env != nullptr && std::atoi(env) != 0;
+}
+
+static bool fg_grouped_esimd_dense_run(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
+                                       ggml_type src1_type, int32_t src1_prec, float * dst, int64_t M, int64_t N,
+                                       int64_t K, int64_t ldd, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if (!fg_grouped_esimd_dense_enabled() ||
+        !ggml_sycl_grouped_gemm_esimd_enabled() ||
+        ldd != M ||
+        g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
+        (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) ||
+        !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd, INT32_MAX)) {
+        return false;
+    }
+    const int combo = fg_esimd_remap(stream, fg_pick_combo(stream, src1_type, src1_prec), src0_type, src0_reordered);
+    if (combo < 0) {
+        return false;
+    }
+    bool launched = false;
+    fg_visit_combo(combo, [&](auto s) {
+        using S = decltype(s);
+        if constexpr (fg_esimd_combo<S>()) {
+            constexpr int BN = GGML_SYCL_FG_BN;
+            const int64_t n_tiles = (N + BN - 1) / BN;
+            if (n_tiles > INT32_MAX / BN) {
+                return;
+            }
+            const int Npad = (int) (n_tiles * BN);
+            ggml_sycl_pool_alloc<ggml_sycl_grouped_gemm_tile> tiles_dev(pool, n_tiles);
+            ggml_sycl_grouped_gemm_tile * tiles_ptr = tiles_dev.get();
+            const int N_i32 = (int) N;
+            stream->parallel_for(sycl::range<1>((size_t) n_tiles), [=](sycl::id<1> id) {
+                const int t  = (int) id[0];
+                const int n0 = t * BN;
+                const int n1 = n0 + BN < N_i32 ? n0 + BN : N_i32;
+                tiles_ptr[t] = { 0, n0, n1 };
+            });
+
+            ggml_sycl_pool_alloc<typename S::tsb> packed_b(pool, (size_t) K * Npad);
+            if (src1_type == GGML_TYPE_F16) {
+                fused_gemm_pack_b<typename S::EB>((const sycl::half *) src1, packed_b.get(), N_i32, Npad, (int) K, stream);
+            } else if (src1_type == GGML_TYPE_BF16) {
+                fused_gemm_pack_b<typename S::EB>((const fg_bf16 *) src1, packed_b.get(), N_i32, Npad, (int) K, stream);
+            } else {
+                fused_gemm_pack_b<typename S::EB>((const float *) src1, packed_b.get(), N_i32, Npad, (int) K, stream);
+            }
+
+            const typename S::tsb * packed = packed_b.get();
+            fg_visit_type(src0_type, src0_reordered, [&](auto tag) {
+                using block_q_t = typename decltype(tag)::type;
+                if constexpr (ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
+                    launched = ggml_sycl_grouped_gemm_esimd<block_q_t, typename S::tsb, S::SG>(
+                        (const char *) src0, 0, tiles_ptr, packed, dst, (int) M, Npad, (int) K, {},
+                        decltype(tag)::reordered, n_tiles, stream);
+                }
+            });
+        }
+    });
+    return launched;
+}
+
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    if (fg_grouped_esimd_dense_run(src0_type, src0_reordered, src0, src1, src1_type, src1_prec, dst, M, N, K, ldd, pool, stream)) {
+        return true;
+    }
     if (fg_esimd_run(src0_type, src0_reordered, src0, src1, src1_type, src1_prec, dst, M, N, K, ldd, pool, stream)) {
         return true;
     }
