@@ -12527,6 +12527,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 2, 1024, { 1, 1 }, { 1, 1 }));
     }
 
+    // Dense Q4_K ESIMD fused GEMM (64 < N <= 128, BN=64, MR=16): tile tails, padding, and reordered (SoA) weights.
+    for (int64_t n : {65, 96, 100, 127, 128}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 64, n, 1024, { 1, 1 }, { 1, 1 }));
+    }
+    test_cases.emplace_back(new test_mul_mat_reorder_then_big_batch(GGML_TYPE_Q4_K, 100, 64));
+
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
