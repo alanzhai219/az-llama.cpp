@@ -5,6 +5,7 @@
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <tuple>
 #include <mutex>
@@ -1188,10 +1189,54 @@ static bool fg_fused_run(ggml_type src0_type, bool src0_reordered, const void * 
     });
 }
 
+static bool fg_esimd_run(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1,
+                         ggml_type src1_type, int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K,
+                         int64_t ldd, ggml_sycl_pool & pool, dpct::queue_ptr stream) {
+    constexpr int     BN    = 64;
+    constexpr int64_t min_n = GGML_SYCL_FG_MAX_N + 1;
+    constexpr int64_t max_n = 128;
+    if (!g_ggml_sycl_enable_esimd ||
+        src0_type != GGML_TYPE_Q4_K ||
+        g_ggml_sycl_dynamic_precision != GGML_SYCL_DYNAMIC_PRECISION_F16 ||
+        !fg_mode_meets(GGML_SYCL_DYNAMIC_PRECISION_F16, src1_prec) ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) ||
+        (src1_type != GGML_TYPE_F32 && src1_type != GGML_TYPE_F16 && src1_type != GGML_TYPE_BF16) ||
+        N < min_n || !ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, N, K, ldd, max_n) ||
+        M % 16 != 0) {
+        return false;
+    }
+    if constexpr (fg_listed<16>()) {
+        if (fg_device_combos(stream->get_device()) & (1 << 0)) {
+            const int64_t groups_n = (N + BN - 1) / BN;
+            const int     Npad     = (int) (groups_n * BN);
+
+            ggml_sycl_pool_alloc<sycl::half> packed_b(pool, (size_t) K * Npad);
+            if (src1_type == GGML_TYPE_F16) {
+                fused_gemm_pack_b<fg_elem<fg_half>>((const sycl::half *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+            } else if (src1_type == GGML_TYPE_BF16) {
+                fused_gemm_pack_b<fg_elem<fg_half>>((const fg_bf16 *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+            } else {
+                fused_gemm_pack_b<fg_elem<fg_half>>((const float *) src1, packed_b.get(), (int) N, Npad, (int) K, stream);
+            }
+
+            switch (src0_type) {
+                case GGML_TYPE_Q4_K:
+                    return ggml_sycl_fused_gemm_q4_K_esimd(src0, packed_b.get(), dst, (int) M, (int) N, Npad, (int) K,
+                                                           (int) ldd, src0_reordered, stream);
+                default:
+                    return false;
+            }
+        }
+    }
+    return false;
+}
+
 bool ggml_sycl_fused_dequant_gemm(ggml_type src0_type, bool src0_reordered, const void * src0, const void * src1, ggml_type src1_type,
                                   int32_t src1_prec, float * dst, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                   ggml_sycl_pool & pool, dpct::queue_ptr stream) {
-    // every BN columns dequantize A again, so wide N is left to the library GEMM.
+    if (fg_esimd_run(src0_type, src0_reordered, src0, src1, src1_type, src1_prec, dst, M, N, K, ldd, pool, stream)) {
+        return true;
+    }
     // src0_reordered: the persistent weight reorder may have been installed on this
     // tensor by an earlier small-batch mul_mat; the A stage then has to decode the
     // SoA layout. Types without an SoA stage (fg_soa<T>::supported == false)

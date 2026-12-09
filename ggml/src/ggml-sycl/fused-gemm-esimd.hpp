@@ -30,4 +30,8 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
 // GGML_SYCL_MMID_ESIMD: 1 (default) takes the ESIMD kernel above where it applies, 0 never does
 bool ggml_sycl_grouped_gemm_esimd_enabled();
 
+// Dense Q4_K ESIMD kernel for Xe2 / Xe3 (NW = 16): register-direct dequant into dpas, no SLM/barriers.
+bool ggml_sycl_fused_gemm_q4_K_esimd(const void * src0, const sycl::half * packed, float * dst, int M, int N, int Npad,
+                                     int K, int ldd, bool reordered, dpct::queue_ptr stream);
+
 #endif // GGML_SYCL_FUSED_GEMM_ESIMD_HPP
