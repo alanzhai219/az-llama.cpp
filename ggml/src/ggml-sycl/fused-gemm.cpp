@@ -319,25 +319,41 @@ static int fg_pick_combo(dpct::queue_ptr stream, ggml_type src1_type, int32_t sr
 template <typename E, typename T_src>
 static void fused_gemm_pack_b(const T_src * y, typename E::store * packed, int N, int Npad, int K,
                               dpct::queue_ptr stream) {
-    constexpr int V   = 4 / sizeof(typename E::store);
-    const int     kqs = K / V;
-    stream->parallel_for(sycl::range<1>((size_t) Npad * kqs), [=](sycl::id<1> id) {
-        const int idx = id[0];
-        const int n   = idx / kqs;
-        const int kq  = idx - n * kqs;
-        typename E::store vals[V] = {};
-        if (n < N) {
-            const T_src * src = y + (size_t) n * K + V * kq;
+    constexpr int V    = 4 / sizeof(typename E::store);
+    constexpr int TILE = 16;
+    const int     kqs  = K / V;
+    const int     gn   = (Npad + TILE - 1) / TILE;
+    const int     gk   = (kqs + TILE - 1) / TILE;
+    struct alignas(4) pack_word {
+        typename E::store v[V];
+    };
+    static_assert(sizeof(pack_word) == 4, "pack_word must be 4 bytes");
+    stream->submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<pack_word, 1> tile(TILE * (TILE + 1), cgh);
+        cgh.parallel_for(
+            sycl::nd_range<2>(sycl::range<2>((size_t) gn * TILE, (size_t) gk * TILE), sycl::range<2>(TILE, TILE)),
+            [=](sycl::nd_item<2> item) {
+                const int ly = item.get_local_id(0);
+                const int lx = item.get_local_id(1);
+                const int n  = item.get_group(0) * TILE + ly;
+                const int kq = item.get_group(1) * TILE + lx;
+                pack_word w  = {};
+                if (n < N && kq < kqs) {
+                    const T_src * src = y + (size_t) n * K + (size_t) V * kq;
 #pragma unroll
-            for (int v = 0; v < V; ++v) {
-                vals[v] = E::cvt((float) src[v]);
-            }
-        }
-        typename E::store * out = packed + ((size_t) kq * Npad + n) * V;
-#pragma unroll
-        for (int v = 0; v < V; ++v) {
-            out[v] = vals[v];
-        }
+                    for (int v = 0; v < V; ++v) {
+                        w.v[v] = E::cvt((float) src[v]);
+                    }
+                }
+                tile[ly * (TILE + 1) + lx] = w;
+                sycl::group_barrier(item.get_group());
+
+                const int kq_out = item.get_group(1) * TILE + ly;
+                const int n_out  = item.get_group(0) * TILE + lx;
+                if (kq_out < kqs && n_out < Npad) {
+                    ((pack_word *) packed)[(size_t) kq_out * Npad + n_out] = tile[lx * (TILE + 1) + ly];
+                }
+            });
     });
 }
 
